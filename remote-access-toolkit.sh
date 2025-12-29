@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# Remote Access Toolkit (Ubuntu 22.04+)
-# OpenSSH + XRDP (+ optional XFCE) + status + firewall + user mgmt + nuke
-# Error-handling enhanced: traps, diagnostics, safe UFW behavior
+# OpenSSH + XDG + RDP Toolkit (Ubuntu 22.04+ / Ubuntu-based distros)
+# Author: iamtakdir (github.com/iamtakdir)
+# Repo: https://github.com/iamtakdir/openssh-xdg-rdp-toolkit-linux
 
 # ---------- Colors / UI ----------
 RED="\033[0;31m"; GRN="\033[0;32m"; YLW="\033[0;33m"; BLU="\033[0;34m"; CYN="\033[0;36m"; BOLD="\033[1m"; NC="\033[0m"
@@ -21,7 +21,7 @@ on_error() {
   local line_no=${1:-"?"}
   err "Script failed (exit=${exit_code}) at line ${line_no}."
   err "Last command: ${LAST_CMD}"
-  err "Tip: Re-run with:  bash -x $0   for a trace."
+  err "Tip: Re-run with:  sudo bash -x $0   for a trace."
   exit "$exit_code"
 }
 trap 'on_error $LINENO' ERR
@@ -32,16 +32,6 @@ die() { err "$*"; exit 1; }
 need_root() { [[ "${EUID}" -eq 0 ]] || die "Run as root: sudo bash $0"; }
 
 have_cmd() { command -v "$1" >/dev/null 2>&1; }
-
-require_ubuntu_22_plus() {
-  [[ -r /etc/os-release ]] || die "Cannot read /etc/os-release"
-  # shellcheck disable=SC1091
-  . /etc/os-release
-  [[ "${ID:-}" == "ubuntu" ]] || die "This script is for Ubuntu. Detected: ${ID:-unknown}"
-  local major="${VERSION_ID%%.*}"
-  [[ "$major" =~ ^[0-9]+$ ]] || die "Could not parse VERSION_ID: ${VERSION_ID:-unknown}"
-  (( major >= 22 )) || die "Ubuntu 22.04+ required. Detected: ${VERSION_ID:-unknown}"
-}
 
 pause() { read -r -p "Press Enter to continue..." _ || true; }
 
@@ -65,6 +55,68 @@ backup_file() {
   local b="${f}.bak.$(date +%F_%H%M%S)"
   cp -a "$f" "$b"
   ok "Backup created: $b"
+}
+
+# Accept Ubuntu + Ubuntu-based distros (Mint, Pop, elementary, Zorin, KDE neon, etc.)
+# Enforce Ubuntu base 22.04+ when we can reliably detect it.
+require_ubuntu_22_plus() {
+  [[ -r /etc/os-release ]] || die "Cannot read /etc/os-release"
+  # shellcheck disable=SC1091
+  . /etc/os-release
+
+  local original_id="${ID:-unknown}"
+  local original_like="${ID_LIKE:-}"
+
+  local is_ubuntu_like="no"
+  if [[ "${ID:-}" == "ubuntu" ]]; then
+    is_ubuntu_like="yes"
+  elif [[ " ${ID_LIKE:-} " == *" ubuntu "* ]]; then
+    is_ubuntu_like="yes"
+  fi
+
+  [[ "$is_ubuntu_like" == "yes" ]] || die "Ubuntu-based system required. Detected: ${original_id}"
+
+  # Determine Ubuntu base version
+  local base_ver=""
+
+  # Direct Ubuntu
+  if [[ "${original_id}" == "ubuntu" && -n "${VERSION_ID:-}" ]]; then
+    base_ver="${VERSION_ID}"
+  fi
+
+  # Linux Mint & some derivatives provide Ubuntu base info here
+  if [[ -z "$base_ver" && -r /etc/upstream-release/lsb-release ]]; then
+    # shellcheck disable=SC1091
+    . /etc/upstream-release/lsb-release
+    base_ver="${DISTRIB_RELEASE:-}"
+  fi
+
+  # Some derivatives provide upstream os-release
+  if [[ -z "$base_ver" && -r /etc/upstream-release/os-release ]]; then
+    # shellcheck disable=SC1091
+    . /etc/upstream-release/os-release
+    base_ver="${VERSION_ID:-}"
+  fi
+
+  # Sometimes /usr/lib/os-release contains upstream info (best-effort)
+  if [[ -z "$base_ver" && -r /usr/lib/os-release ]]; then
+    # shellcheck disable=SC1091
+    . /usr/lib/os-release
+    if [[ "${ID:-}" == "ubuntu" && -n "${VERSION_ID:-}" ]]; then
+      base_ver="${VERSION_ID}"
+    fi
+  fi
+
+  # If still unknown, allow but warn
+  if [[ -z "$base_ver" ]]; then
+    warn "Could not determine Ubuntu base version for '${original_id}' (ID_LIKE='${original_like}')."
+    warn "Continuing anyway, but Ubuntu base 22.04+ is recommended for best compatibility."
+    return 0
+  fi
+
+  local major="${base_ver%%.*}"
+  [[ "$major" =~ ^[0-9]+$ ]] || die "Could not parse Ubuntu base version: $base_ver"
+  (( major >= 22 )) || die "Ubuntu base 22.04+ required. Detected base: $base_ver"
 }
 
 # ---------- Apt ----------
@@ -116,9 +168,9 @@ ufw_enable_safe() {
   if ufw status | grep -qi "inactive"; then
     warn "UFW is inactive."
 
-    # If currently connected via SSH, ensure SSH is allowed before enabling
+    # Prevent lockout if currently connected over SSH
     if is_ssh_session; then
-      warn "You are on an SSH session. We'll ensure port 22 is allowed before enabling UFW to avoid lockout."
+      warn "SSH session detected. Allowing port 22 before enabling UFW to avoid lockout."
       ufw allow 22/tcp || true
     fi
 
@@ -208,7 +260,7 @@ install_enable_ssh() {
   fi
 
   warn "Security tip: Prefer SSH keys. Password auth can be risky."
-  if confirm "Harden SSH now (disable root login, optionally disable password auth)?"; then
+  if confirm "Harden SSH now (disable root login, optional disable password auth)?"; then
     harden_ssh
   fi
 }
@@ -224,7 +276,6 @@ harden_ssh() {
 
   backup_file "$cfg"
 
-  # Ensure settings exist and are set
   if grep -qE '^\s*PermitRootLogin' "$cfg"; then
     sed -i 's/^\s*PermitRootLogin.*/PermitRootLogin no/' "$cfg"
   else
@@ -258,9 +309,7 @@ install_enable_xrdp() {
     if [[ -f "$startwm" ]]; then
       backup_file "$startwm"
 
-      # Avoid duplicating entries
       if ! grep -q "startxfce4" "$startwm"; then
-        # Best-effort: comment default exec lines if present
         sed -i 's/^\(test -x .*x11.*\)$/# \1/' "$startwm" || true
         sed -i 's/^\(exec .*x11.*\)$/# \1/' "$startwm" || true
         echo "startxfce4" >> "$startwm"
@@ -273,7 +322,7 @@ install_enable_xrdp() {
     warn "No desktop installed. XRDP may not show a usable session on minimal servers."
   fi
 
-  # Ensure xrdp user can read cert (common issue on some setups)
+  # Ensure xrdp can read certs on some systems (best-effort)
   if getent group ssl-cert >/dev/null 2>&1; then
     usermod -aG ssl-cert xrdp || true
   fi
@@ -310,16 +359,18 @@ If you are on Ubuntu Desktop:
 3) Allow 3389/tcp in firewall if needed
 
 If you are on a server:
-Use XRDP + XFCE (supported by this script).
+Use XRDP + XFCE (supported by this toolkit).
 EOF
 }
 
 # ---------- Status ----------
 show_status() {
-  echo -e "${BOLD}=== Remote Access Toolkit Status ===${NC}"
-  # shellcheck disable=SC1091
-  . /etc/os-release
-  echo -e "${BOLD}OS:${NC} ${PRETTY_NAME:-unknown}"
+  echo -e "${BOLD}=== OpenSSH + XDG + RDP Toolkit Status ===${NC}"
+  if [[ -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    echo -e "${BOLD}OS:${NC} ${PRETTY_NAME:-unknown} (ID=${ID:-unknown})"
+  fi
   echo
 
   local_ips
@@ -390,7 +441,9 @@ nuke_all() {
 # ---------- Menu ----------
 menu() {
   clear || true
-  echo -e "${BOLD}${BLU}Remote Access Toolkit (Ubuntu 22.04+)${NC}"
+  echo -e "${BOLD}${BLU}OpenSSH + XDG + RDP Toolkit (Ubuntu 22.04+ / Ubuntu-based)${NC}"
+  echo -e "${BOLD}Author:${NC} iamtakdir (github.com/iamtakdir)"
+  echo
   echo -e "1) Install + Enable SSH (OpenSSH)"
   echo -e "2) Disable SSH"
   echo -e "3) Install + Enable RDP (XRDP) (+ optional XFCE)"
@@ -398,7 +451,7 @@ menu() {
   echo -e "5) Create user + set password"
   echo -e "6) Show status + IP addresses"
   echo -e "7) GNOME remote desktop note (Ubuntu Desktop)"
-  echo -e "8) Harden SSH (disable root, optional disable password auth)"
+  echo -e "8) Harden SSH (disable root login, optional disable password auth)"
   echo -e "9) NUKE (remove SSH/XRDP/XFCE + close ports)"
   echo -e "0) Exit"
   echo
